@@ -1,3 +1,5 @@
+using SaludConecta.Gateway.Middleware;
+
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddProblemDetails();
@@ -7,6 +9,8 @@ builder.Services
     .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));
 
 var app = builder.Build();
+
+app.UseMiddleware<InternalRouteBlockingMiddleware>();
 
 app.MapHealthChecks("/health");
 app.MapReverseProxy();
