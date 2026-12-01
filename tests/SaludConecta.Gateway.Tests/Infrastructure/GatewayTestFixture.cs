@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Xunit;
@@ -7,6 +8,7 @@ namespace SaludConecta.Gateway.Tests.Infrastructure;
 
 public sealed class GatewayTestFixture : IAsyncLifetime
 {
+    public TestJwtTokenFactory JwtFactory { get; } = new();
     public StubDownstreamServer Iam { get; private set; } = null!;
     public StubDownstreamServer Consent { get; private set; } = null!;
     public StubDownstreamServer Integration { get; private set; } = null!;
@@ -18,6 +20,20 @@ public sealed class GatewayTestFixture : IAsyncLifetime
     public async Task InitializeAsync()
     {
         Iam = await StubDownstreamServer.StartAsync("iam");
+        Iam.CustomHandler = async context =>
+        {
+            if (context.Request.Path.Equals("/.well-known/jwks.json", StringComparison.OrdinalIgnoreCase)
+                && HttpMethods.IsGet(context.Request.Method))
+            {
+                context.Response.StatusCode = StatusCodes.Status200OK;
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync(JwtFactory.GetJwksJson());
+                return true;
+            }
+
+            return false;
+        };
+
         Consent = await StubDownstreamServer.StartAsync("consent");
         Integration = await StubDownstreamServer.StartAsync("integration");
         Consultation = await StubDownstreamServer.StartAsync("consultation");
@@ -35,6 +51,9 @@ public sealed class GatewayTestFixture : IAsyncLifetime
             {
                 var overrides = new Dictionary<string, string?>
                 {
+                    ["Auth:Issuer"] = TestJwtTokenFactory.DefaultIssuer,
+                    ["Auth:Audience"] = TestJwtTokenFactory.DefaultAudience,
+                    ["Auth:JwksUrl"] = $"{Iam.BaseAddress}/.well-known/jwks.json",
                     ["ReverseProxy:Clusters:iam:Destinations:d1:Address"] = Iam.BaseAddress,
                     ["ReverseProxy:Clusters:consent:Destinations:d1:Address"] = Consent.BaseAddress,
                     ["ReverseProxy:Clusters:integration:Destinations:d1:Address"] = Integration.BaseAddress,
@@ -67,5 +86,6 @@ public sealed class GatewayTestFixture : IAsyncLifetime
         await Integration.DisposeAsync();
         await Consultation.DisposeAsync();
         await Alerts.DisposeAsync();
+        JwtFactory.Dispose();
     }
 }
