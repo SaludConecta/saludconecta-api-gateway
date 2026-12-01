@@ -1,17 +1,50 @@
 using System.Globalization;
+using System.Security.Authentication;
+using System.Text.Json;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using SaludConecta.Gateway.Configuration;
+using SaludConecta.Gateway.Health;
 using SaludConecta.Gateway.Middleware;
 using SaludConecta.Gateway.Security;
+using Yarp.ReverseProxy.Configuration;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.ConfigureHttpsDefaults(https =>
+    {
+        https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+    });
+});
+
 builder.Services.AddProblemDetails();
-builder.Services.AddHealthChecks();
+
+builder.Services.AddHttpClient(DownstreamClusterHealthCheck.HttpClientName, client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(2);
+});
+
+var healthChecks = builder.Services.AddHealthChecks();
+foreach (var clusterId in new[] { "iam", "consent", "integration", "consultation", "alerts" })
+{
+    var id = clusterId;
+    healthChecks.Add(new HealthCheckRegistration(
+        name: id,
+        factory: sp => new DownstreamClusterHealthCheck(
+            id,
+            sp.GetRequiredService<IProxyConfigProvider>(),
+            sp.GetRequiredService<IHttpClientFactory>(),
+            sp.GetRequiredService<ILogger<DownstreamClusterHealthCheck>>()),
+        failureStatus: HealthStatus.Degraded,
+        tags: ["downstream"]));
+}
 
 builder.Services.Configure<AuthOptions>(builder.Configuration.GetSection(AuthOptions.SectionName));
 builder.Services.AddHttpClient(JwksKeyProvider.HttpClientName, client =>
@@ -36,7 +69,9 @@ builder.Services.AddOptions<Microsoft.AspNetCore.Cors.Infrastructure.CorsOptions
                 policy.WithOrigins(origins)
                     .AllowAnyMethod()
                     .AllowAnyHeader()
-                    .WithExposedHeaders("X-Correlation-Id", "Retry-After");
+                    .WithExposedHeaders(
+                        CorrelationIdAndSecurityHeadersMiddleware.CorrelationIdHeader,
+                        "Retry-After");
             }
         });
     });
@@ -188,13 +223,46 @@ builder.Services
 
 var app = builder.Build();
 
+app.UseMiddleware<CorrelationIdAndSecurityHeadersMiddleware>();
+
+app.UseExceptionHandler(exceptionApp =>
+{
+    exceptionApp.Run(async context =>
+    {
+        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+        context.Response.ContentType = "application/problem+json";
+
+        var problem = new ProblemDetails
+        {
+            Type = "https://tools.ietf.org/html/rfc9110#section-15.6.1",
+            Title = "Internal Server Error",
+            Status = StatusCodes.Status500InternalServerError,
+            Detail = "An unexpected error occurred while processing the request.",
+            Instance = context.Request.Path.Value
+        };
+        problem.Extensions["correlationId"] = context.TraceIdentifier;
+
+        await context.Response.WriteAsJsonAsync(problem, options: null, contentType: "application/problem+json");
+    });
+});
+
+if (!app.Environment.IsDevelopment() && !app.Environment.IsEnvironment("Testing"))
+{
+    app.UseHsts();
+    app.UseHttpsRedirection();
+}
+
 app.UseMiddleware<InternalRouteBlockingMiddleware>();
 app.UseCors(CorsOptions.PolicyName);
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseRateLimiter();
 
-app.MapHealthChecks("/health").AllowAnonymous();
+app.MapHealthChecks("/health", new HealthCheckOptions
+{
+    ResponseWriter = WriteHealthResponseAsync
+}).AllowAnonymous();
+
 app.MapReverseProxy();
 
 app.Run();
@@ -213,6 +281,26 @@ static string ResolveClientIp(HttpContext context)
     }
 
     return context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+}
+
+static Task WriteHealthResponseAsync(HttpContext context, HealthReport report)
+{
+    context.Response.ContentType = "application/json";
+
+    var payload = new
+    {
+        status = report.Status.ToString(),
+        totalDurationMs = Math.Round(report.TotalDuration.TotalMilliseconds, 2),
+        checks = report.Entries.ToDictionary(
+            e => e.Key,
+            e => new
+            {
+                status = e.Value.Status.ToString(),
+                durationMs = Math.Round(e.Value.Duration.TotalMilliseconds, 2)
+            })
+    };
+
+    return context.Response.WriteAsync(JsonSerializer.Serialize(payload));
 }
 
 public partial class Program;
