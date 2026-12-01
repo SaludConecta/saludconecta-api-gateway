@@ -1,7 +1,10 @@
+using System.Globalization;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
+using SaludConecta.Gateway.Configuration;
 using SaludConecta.Gateway.Middleware;
 using SaludConecta.Gateway.Security;
 
@@ -16,6 +19,98 @@ builder.Services.AddHttpClient(JwksKeyProvider.HttpClientName, client =>
     client.Timeout = TimeSpan.FromSeconds(5);
 });
 builder.Services.AddSingleton<JwksKeyProvider>();
+
+builder.Services.Configure<CorsOptions>(builder.Configuration.GetSection(CorsOptions.SectionName));
+builder.Services.AddCors();
+builder.Services.AddOptions<Microsoft.AspNetCore.Cors.Infrastructure.CorsOptions>()
+    .Configure<IOptions<CorsOptions>>((options, corsOptionsAccessor) =>
+    {
+        var origins = corsOptionsAccessor.Value.AllowedOrigins
+            .Where(o => !string.IsNullOrWhiteSpace(o))
+            .ToArray();
+
+        options.AddPolicy(CorsOptions.PolicyName, policy =>
+        {
+            if (origins.Length > 0)
+            {
+                policy.WithOrigins(origins)
+                    .AllowAnyMethod()
+                    .AllowAnyHeader()
+                    .WithExposedHeaders("X-Correlation-Id", "Retry-After");
+            }
+        });
+    });
+
+builder.Services.Configure<RateLimitingOptions>(builder.Configuration.GetSection(RateLimitingOptions.SectionName));
+builder.Services.AddRateLimiter();
+builder.Services.AddOptions<Microsoft.AspNetCore.RateLimiting.RateLimiterOptions>()
+    .Configure<IOptions<RateLimitingOptions>>((options, rateLimitingAccessor) =>
+    {
+        var rateLimitingOptions = rateLimitingAccessor.Value;
+        options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+        options.OnRejected = async (context, cancellationToken) =>
+        {
+            var retryAfterSeconds = rateLimitingOptions.WindowSeconds;
+            if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+            {
+                retryAfterSeconds = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds));
+            }
+
+            context.HttpContext.Response.Headers.RetryAfter = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+            context.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+            context.HttpContext.Response.ContentType = "application/problem+json";
+
+            var problem = new ProblemDetails
+            {
+                Type = "https://tools.ietf.org/html/rfc6585#section-4",
+                Title = "Too Many Requests",
+                Status = StatusCodes.Status429TooManyRequests,
+                Detail = "Rate limit exceeded. Please try again later.",
+                Instance = context.HttpContext.Request.Path.Value
+            };
+            problem.Extensions["correlationId"] = context.HttpContext.TraceIdentifier;
+
+            await context.HttpContext.Response.WriteAsJsonAsync(
+                problem,
+                options: null,
+                contentType: "application/problem+json",
+                cancellationToken: cancellationToken);
+        };
+
+        var window = TimeSpan.FromSeconds(Math.Max(1, rateLimitingOptions.WindowSeconds));
+
+        options.AddPolicy(RateLimitingOptions.LoginPolicyName, httpContext =>
+        {
+            var clientIp = ResolveClientIp(httpContext);
+            return RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: $"login:{clientIp}",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = Math.Max(1, rateLimitingOptions.LoginPermitLimit),
+                    Window = window,
+                    QueueLimit = 0,
+                    AutoReplenishment = true
+                });
+        });
+
+        options.AddPolicy(RateLimitingOptions.ApiPolicyName, httpContext =>
+        {
+            var subject = httpContext.User.FindFirst("sub")?.Value;
+            var partitionKey = !string.IsNullOrWhiteSpace(subject)
+                ? $"user:{subject}"
+                : $"ip:{ResolveClientIp(httpContext)}";
+
+            return RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: partitionKey,
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = Math.Max(1, rateLimitingOptions.ApiPermitLimit),
+                    Window = window,
+                    QueueLimit = 0,
+                    AutoReplenishment = true
+                });
+        });
+    });
 
 builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
@@ -94,12 +189,30 @@ builder.Services
 var app = builder.Build();
 
 app.UseMiddleware<InternalRouteBlockingMiddleware>();
+app.UseCors(CorsOptions.PolicyName);
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 
 app.MapHealthChecks("/health").AllowAnonymous();
 app.MapReverseProxy();
 
 app.Run();
+
+static string ResolveClientIp(HttpContext context)
+{
+    var forwardedFor = context.Request.Headers["X-Forwarded-For"].FirstOrDefault();
+    if (!string.IsNullOrWhiteSpace(forwardedFor))
+    {
+        var firstIp = forwardedFor.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(firstIp))
+        {
+            return firstIp;
+        }
+    }
+
+    return context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+}
 
 public partial class Program;
